@@ -1,73 +1,62 @@
-# Metal Render Pipeline
+# 2D Fragment-Shader Harness
 AJ Matheson-Lieber
 
-[![Final Render](Documentation/custom-model.png)](https://youtu.be/RUhq3tnou9s)
+A minimal Metal + C++ harness for 2D math visualizations. The vertex shader emits a full-screen triangle and the fragment shader does all of the work, Shadertoy-style. Iterate on visualizations by editing one string.
 
 ## Dependencies
 
-These samples include the **metal-cpp** and **metal-cpp-extensions** libraries.
+Ships with **metal-cpp** and **metal-cpp-extensions**. Requires Apple Clang with C++17 support. macOS only.
 
-Use either the included Xcode project or the UNIX make utility to build the project.
+## Build
 
-This project requires C++17 support (available since Xcode 9.3).
+```
+make           # optimized build → build/render-pipeline
+make DEBUG=1   # -g, no optimizations
+make ASAN=1    # +address sanitizer
+make clean
+```
 
-## Building with Make
+## Run
 
-To build the samples using a Makefile, open the terminal and run the `make` command. The build process will put the executables into the `build/` folder.
+```
+./build/render-pipeline
+```
 
-By default, the Makefile compiles the source with the `-O2` optimization level. Pass the following options to make change the build configuration:
+A 1024×1024 window opens with a UV gradient whose blue channel pulses on `sin(time)`.
 
-* `DEBUG=1` : disable optimizations and include symbols (`-g`).
-* `ASAN=1` : build with address sanitizer support (`-fsanitize=address`).
+### Controls
 
-## Overview
+- **Scroll** — zoom in/out
+- **Left-click drag** — pan
+- **⌘W** — close window
+- **⌘Q** — quit
 
-This project implements a real-time rendering pipeline in **Metal** using **C++**. I was motivated to create this project after taking a class on 3d computer graphics. This project is an exploratory implementation of a lower-level graphics API using C++ and Metal.
+## Writing a visualization
 
-The final pipeline includes:
+Everything relevant lives in `src/render-pipeline/render-pipeline.cpp`. Edit the `shaderSrc` string inside `Renderer::buildShaders`.
 
-- **Point-based Blinn–Phong lighting**
-- **Procedural sphere generation**
-- **Three custom material presets**
-- **Object and Material file loading**
+The fragment shader receives one uniform block:
 
+```metal
+struct Uniforms {
+    float2 resolution;  // drawable size in pixels
+    float  time;        // seconds since launch
+    float  zoom;        // scroll-controlled, default 1.0
+    float2 pan;         // drag-controlled, uv units
+    float2 _pad;
+};
+```
 
-This project provided hands-on experience with GPU programming, shader development, and the structure of a graphics pipeline outside of a high-level engine.
+`v2f::uv` arrives in `[0, 1]` across the visible area. For centered math coordinates with square aspect:
 
----
+```metal
+float2 p = (in.uv - 0.5) / u.zoom + u.pan;
+p.x *= u.resolution.x / u.resolution.y;
+```
 
-### Lighting Implementation
-
-The template only supported directional diffuse lighting. Implementing point-based Blinn–Phong lighting involved:
-
-- Restructuring uniform buffers  
-- Adding a light position and intensity  
-- Rewriting the fragment shader  
-- Debugging issues related to coordinate spaces and normal correctness  
-
-### Object File Loading
-
-I added a custom Object (.obj) and Material (.mtl) file parser based on the Wavefront Object file format. The system supports specular color, diffuse color, emmissive color, and shininess based on the lighting implementation I currently have (so no reflection or textures yet). File parsing requires:
-
-- Text based file parsing
-- Input validation and security
-- Memory allocation and management
-
-### Geometry Generation Fallback
-
-Metal does not provide built-in primitive shapes, so I decided to implement procedural sphere generation as a fallback. Procedurally generating spheres required:
-
-- Computing latitude/longitude vertices  
-- Generating smooth normals  
-- Building indexed triangle lists  
-- Testing lighting across material presets to confirm correctness  
-
-
-
-
----
+To add a new uniform, extend both the C++ `Uniforms` struct and the MSL `Uniforms` struct in `buildShaders` — they must stay layout-compatible.
 
 ## Sources
 
-- https://developer.apple.com/metal/sample-code/  
+- https://developer.apple.com/metal/sample-code/
 - https://developer.apple.com/documentation/Metal/
