@@ -24,6 +24,25 @@ make clean
 
 A 1024×1024 window opens with a UV gradient whose blue channel pulses on `sin(time)`.
 
+### Write Video
+
+Render directly to a visualization package instead of opening the window:
+
+```
+./build/render-pipeline --video output.mov
+```
+
+This creates a new folder under `visualizations/` containing `output.mov` and `shader-info.txt`.
+
+Useful variants:
+
+```
+./build/render-pipeline --video output.mov --duration 24 --fps 60 --size 1024x1024
+./build/render-pipeline --video output.mov --seconds 4 --width 1920 --height 1080
+```
+
+Video mode uses deterministic frame time (`frame / fps`). Each run creates a new timestamped folder.
+
 ### Controls
 
 - **Scroll** — zoom in/out

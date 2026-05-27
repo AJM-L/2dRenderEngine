@@ -7,7 +7,18 @@
 //
 
 #include <cassert>
+#include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
 
 #define NS_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
@@ -22,7 +33,22 @@
 #include <objc/runtime.h>
 #include <objc/message.h>
 
+#include "src/render-pipeline/video-writer.h"
+
+// ── Scene selection ──────────────────────────────────────────────────────────
+// Swap the active #include to change the rendered scene.
+// Each header defines:  static const char* kFragmentShader = R"( ... )";
+#include "shaders/common.h"
+// #include "shaders/mandelbrot.h"
+#include "shaders/julia.h"
+// #include "shaders/plasma.h"
+// ─────────────────────────────────────────────────────────────────────────────
+
 static constexpr int kMaxFramesInFlight = 3;
+static constexpr int kDefaultVideoWidth = 1024;
+static constexpr int kDefaultVideoHeight = 1024;
+static constexpr int kDefaultVideoFps = 60;
+static constexpr float kDefaultVideoDuration = 10.0f;
 
 // NSEvent type constants (from AppKit/NSEvent.h)
 static constexpr unsigned long kNSEventTypeLeftMouseDragged = 6;
@@ -46,6 +72,29 @@ struct Uniforms
     simd::float2 _pad;        // keep 16-byte alignment
 };
 
+struct Options
+{
+    bool showHelp = false;
+    bool writeVideo = false;
+    std::string outputPath = "render.mov";
+    int width = kDefaultVideoWidth;
+    int height = kDefaultVideoHeight;
+    int fps = kDefaultVideoFps;
+    float duration = kDefaultVideoDuration;
+};
+
+static bool parseOptions(int argc, char* argv[], Options* pOptions);
+static void printUsage(const char* executableName);
+static int writeVideo(const Options& options);
+static std::filesystem::path createVisualizationFolder(const Options& options,
+                                                       std::filesystem::path* pMoviePath,
+                                                       std::string* pError);
+static bool writeShaderInfo(const std::filesystem::path& infoPath,
+                            const std::filesystem::path& moviePath,
+                            const Options& options,
+                            int totalFrames,
+                            std::string* pError);
+
 class Renderer
 {
 public:
@@ -54,11 +103,21 @@ public:
 
     void buildShaders();
     void buildBuffers();
+    void encodeFrame(MTL::CommandBuffer* pCmd,
+                     MTL::RenderPassDescriptor* pRpd,
+                     float width,
+                     float height,
+                     float time);
     void draw(MTK::View* pView);
+    bool renderFrameToPixels(float width,
+                             float height,
+                             float time,
+                             std::vector<uint8_t>* pPixels);
 
     // Input hooks — called from the NSEvent monitor block.
     void addScroll(float dy);
     void addDrag(float dx, float dy);
+    void trackCursor(float dx, float dy);
 
 private:
     MTL::Device*              _pDevice;
@@ -111,6 +170,15 @@ private:
 
 int main(int argc, char* argv[])
 {
+    Options options;
+    if (!parseOptions(argc, argv, &options))
+        return 1;
+    if (options.showHelp)
+        return 0;
+
+    if (options.writeVideo)
+        return writeVideo(options);
+
     NS::AutoreleasePool* pAutoreleasePool = NS::AutoreleasePool::alloc()->init();
 
     MyAppDelegate del;
@@ -122,6 +190,266 @@ int main(int argc, char* argv[])
     pAutoreleasePool->release();
 
     return 0;
+}
+
+static bool parsePositiveInt(const char* value, int* pOut)
+{
+    char* end = nullptr;
+    long parsed = std::strtol(value, &end, 10);
+    if (!value[0] || *end != '\0' || parsed <= 0 || parsed > 32768)
+        return false;
+
+    *pOut = static_cast<int>(parsed);
+    return true;
+}
+
+static bool parsePositiveFloat(const char* value, float* pOut)
+{
+    char* end = nullptr;
+    float parsed = std::strtof(value, &end);
+    if (!value[0] || *end != '\0' || parsed <= 0.0f)
+        return false;
+
+    *pOut = parsed;
+    return true;
+}
+
+static bool parseSize(const char* value, int* pWidth, int* pHeight)
+{
+    const char* x = std::strchr(value, 'x');
+    if (!x)
+        x = std::strchr(value, 'X');
+    if (!x)
+        return false;
+
+    std::string width(value, x - value);
+    std::string height(x + 1);
+    return parsePositiveInt(width.c_str(), pWidth) && parsePositiveInt(height.c_str(), pHeight);
+}
+
+static bool parseOptions(int argc, char* argv[], Options* pOptions)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        const char* arg = argv[i];
+        if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0)
+        {
+            printUsage(argv[0]);
+            pOptions->showHelp = true;
+            return true;
+        }
+        else if (std::strcmp(arg, "--video") == 0)
+        {
+            pOptions->writeVideo = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                pOptions->outputPath = argv[++i];
+        }
+        else if (std::strcmp(arg, "--output") == 0 || std::strcmp(arg, "-o") == 0)
+        {
+            if (++i >= argc)
+            {
+                std::fprintf(stderr, "Missing value for %s\n", arg);
+                return false;
+            }
+            pOptions->outputPath = argv[i];
+        }
+        else if (std::strcmp(arg, "--width") == 0)
+        {
+            if (++i >= argc || !parsePositiveInt(argv[i], &pOptions->width))
+            {
+                std::fprintf(stderr, "Invalid --width value\n");
+                return false;
+            }
+        }
+        else if (std::strcmp(arg, "--height") == 0)
+        {
+            if (++i >= argc || !parsePositiveInt(argv[i], &pOptions->height))
+            {
+                std::fprintf(stderr, "Invalid --height value\n");
+                return false;
+            }
+        }
+        else if (std::strcmp(arg, "--size") == 0)
+        {
+            if (++i >= argc || !parseSize(argv[i], &pOptions->width, &pOptions->height))
+            {
+                std::fprintf(stderr, "Invalid --size value; expected WIDTHxHEIGHT\n");
+                return false;
+            }
+        }
+        else if (std::strcmp(arg, "--fps") == 0)
+        {
+            if (++i >= argc || !parsePositiveInt(argv[i], &pOptions->fps))
+            {
+                std::fprintf(stderr, "Invalid --fps value\n");
+                return false;
+            }
+        }
+        else if (std::strcmp(arg, "--duration") == 0 || std::strcmp(arg, "--seconds") == 0)
+        {
+            if (++i >= argc || !parsePositiveFloat(argv[i], &pOptions->duration))
+            {
+                std::fprintf(stderr, "Invalid duration value\n");
+                return false;
+            }
+        }
+        else
+        {
+            std::fprintf(stderr, "Unknown option: %s\n", arg);
+            printUsage(argv[0]);
+            return false;
+        }
+    }
+
+    if (pOptions->writeVideo && pOptions->outputPath.empty())
+    {
+        std::fprintf(stderr, "Video output path cannot be empty\n");
+        return false;
+    }
+
+    return true;
+}
+
+static void printUsage(const char* executableName)
+{
+    std::fprintf(stderr,
+        "Usage:\n"
+        "  %s\n"
+        "  %s --video [output.mov] [--duration seconds] [--fps fps] [--size WIDTHxHEIGHT]\n"
+        "\n"
+        "Options:\n"
+        "  --video [path]       Render a deterministic headless video package instead of opening a window.\n"
+        "  -o, --output path    Movie filename for the package. Defaults to render.mov.\n"
+        "  --duration seconds   Video duration. Defaults to %.1f.\n"
+        "  --seconds seconds    Alias for --duration.\n"
+        "  --fps fps            Frames per second. Defaults to %d.\n"
+        "  --size WIDTHxHEIGHT  Output size. Defaults to %dx%d.\n"
+        "  --width pixels       Output width.\n"
+        "  --height pixels      Output height.\n",
+        executableName,
+        executableName,
+        kDefaultVideoDuration,
+        kDefaultVideoFps,
+        kDefaultVideoWidth,
+        kDefaultVideoHeight);
+}
+
+static std::string sanitizePathComponent(const std::string& value)
+{
+    std::string sanitized;
+    for (char c : value)
+    {
+        if ((c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-' ||
+            c == '_')
+        {
+            sanitized.push_back(c);
+        }
+        else if (c == '.' || c == ' ')
+        {
+            sanitized.push_back('-');
+        }
+    }
+
+    if (sanitized.empty())
+        sanitized = "render";
+
+    return sanitized;
+}
+
+static std::string makeTimestamp()
+{
+    std::time_t now = std::time(nullptr);
+    std::tm localTime = {};
+    localtime_r(&now, &localTime);
+
+    std::ostringstream stream;
+    stream << std::put_time(&localTime, "%Y%m%d-%H%M%S");
+    return stream.str();
+}
+
+static std::filesystem::path createVisualizationFolder(const Options& options,
+                                                       std::filesystem::path* pMoviePath,
+                                                       std::string* pError)
+{
+    try
+    {
+        std::filesystem::path requestedMovie(options.outputPath);
+        std::filesystem::path movieFilename = requestedMovie.filename();
+        if (movieFilename.empty())
+            movieFilename = "render.mov";
+
+        std::string stem = sanitizePathComponent(movieFilename.stem().string());
+        std::filesystem::path visualizationsRoot("visualizations");
+        std::filesystem::create_directories(visualizationsRoot);
+
+        std::filesystem::path folder;
+        std::string baseFolderName = stem + "-" + makeTimestamp();
+        for (int suffix = 0; suffix < 1000; ++suffix)
+        {
+            std::string folderName = baseFolderName;
+            if (suffix > 0)
+                folderName += "-" + std::to_string(suffix);
+
+            folder = visualizationsRoot / folderName;
+            if (!std::filesystem::exists(folder))
+            {
+                std::filesystem::create_directory(folder);
+                *pMoviePath = folder / movieFilename;
+                return folder;
+            }
+        }
+    }
+    catch (const std::filesystem::filesystem_error& error)
+    {
+        if (pError)
+            *pError = error.what();
+    }
+
+    if (pError && pError->empty())
+        *pError = "Failed to create unique visualization folder";
+    return {};
+}
+
+static bool writeShaderInfo(const std::filesystem::path& infoPath,
+                            const std::filesystem::path& moviePath,
+                            const Options& options,
+                            int totalFrames,
+                            std::string* pError)
+{
+    std::ofstream out(infoPath);
+    if (!out)
+    {
+        if (pError)
+            *pError = "Failed to open shader info file for writing";
+        return false;
+    }
+
+    out << "Movie: " << moviePath.filename().string() << "\n";
+    out << "Size: " << options.width << "x" << options.height << "\n";
+    out << "FPS: " << options.fps << "\n";
+    out << "Duration: " << options.duration << " seconds\n";
+    out << "Frames: " << totalFrames << "\n";
+    out << "Time source: frame / fps\n";
+    out << "\n";
+    out << "Common Shader Source\n";
+    out << "====================\n";
+    out << kCommonShaderSrc << "\n";
+    out << "\n";
+    out << "Fragment Shader Source\n";
+    out << "======================\n";
+    out << kFragmentShader << "\n";
+
+    if (!out)
+    {
+        if (pError)
+            *pError = "Failed while writing shader info file";
+        return false;
+    }
+
+    return true;
 }
 
 #pragma mark - AppDelegate
@@ -309,66 +637,10 @@ void Renderer::buildShaders()
 {
     using NS::StringEncoding::UTF8StringEncoding;
 
-    const char* shaderSrc = R"(
-    #include <metal_stdlib>
-    using namespace metal;
-
-    struct Uniforms
-    {
-        float2 resolution;
-        float  time;
-        float  zoom;
-        float2 pan;
-        float2 _pad;
-    };
-
-    struct v2f
-    {
-        float4 position [[position]];
-        float2 uv;
-    };
-
-    // Full-screen triangle generated from vertex_id, no vertex buffer needed.
-    vertex v2f vertexMain(uint vid [[vertex_id]])
-    {
-        float2 pos[3] = { float2(-1.0, -1.0),
-                          float2( 3.0, -1.0),
-                          float2(-1.0,  3.0) };
-        v2f o;
-        o.position = float4(pos[vid], 0.0, 1.0);
-        o.uv       = pos[vid] * 0.5 + 0.5;
-        return o;
-    }
-
-    fragment half4 fragmentMain(v2f in [[stage_in]],
-                                constant Uniforms& u [[buffer(0)]])
-    {
-        float2 uv = (in.uv - 0.5) / u.zoom + 0.5 + u.pan;
-        int iterations = 0;
-        int max_iteration = 1000;
-        float x_temp=0;
-        float x=0;
-        float y=0;
-        
-        for (int i = 0; i < max_iteration; ++i)
-        {
-            x_temp=x*x-y*y+uv.x;
-            y=2*x*y+uv.y;
-            x=x_temp;
-            if (x*x+y*y>4.0)
-                {
-                    break;
-                }
-            iterations++;
-        }
-
-        float3 col = float3(iterations) / float(max_iteration);
-        return half4(half3(col), 1.0);
-    }
-    )";
+    std::string shaderSrc = std::string(kCommonShaderSrc) + kFragmentShader;
 
     NS::Error* pError = nullptr;
-    MTL::Library* pLibrary = _pDevice->newLibrary(NS::String::string(shaderSrc, UTF8StringEncoding), nullptr, &pError);
+    MTL::Library* pLibrary = _pDevice->newLibrary(NS::String::string(shaderSrc.c_str(), UTF8StringEncoding), nullptr, &pError);
     if (!pLibrary)
     {
         __builtin_printf("%s", pError->localizedDescription()->utf8String());
@@ -424,12 +696,37 @@ void Renderer::addDrag(float dx, float dy)
     }
 }
 
+void Renderer::encodeFrame(MTL::CommandBuffer* pCmd,
+                           MTL::RenderPassDescriptor* pRpd,
+                           float width,
+                           float height,
+                           float time)
+{
+    _frame = (_frame + 1) % kMaxFramesInFlight;
+    MTL::Buffer* pUniformBuffer = _pUniformBuffer[_frame];
+
+    _lastResolution = { width, height };
+
+    Uniforms* pU = reinterpret_cast<Uniforms*>(pUniformBuffer->contents());
+    pU->resolution = _lastResolution;
+    pU->time       = time;
+    pU->zoom       = _zoom;
+    pU->pan        = _pan;
+    pU->_pad       = { 0.0f, 0.0f };
+    pUniformBuffer->didModifyRange(NS::Range::Make(0, sizeof(Uniforms)));
+
+    MTL::RenderCommandEncoder* pEnc = pCmd->renderCommandEncoder(pRpd);
+
+    pEnc->setRenderPipelineState(_pPSO);
+    pEnc->setFragmentBuffer(pUniformBuffer, 0, 0);
+    pEnc->drawPrimitives(MTL::PrimitiveType::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+
+    pEnc->endEncoding();
+}
+
 void Renderer::draw(MTK::View* pView)
 {
     NS::AutoreleasePool* pPool = NS::AutoreleasePool::alloc()->init();
-
-    _frame = (_frame + 1) % kMaxFramesInFlight;
-    MTL::Buffer* pUniformBuffer = _pUniformBuffer[_frame];
 
     MTL::CommandBuffer* pCmd = _pCommandQueue->commandBuffer();
     dispatch_semaphore_wait(_semaphore, DISPATCH_TIME_FOREVER);
@@ -440,29 +737,142 @@ void Renderer::draw(MTK::View* pView)
 
     float width  = static_cast<float>(pView->drawableSize().width);
     float height = static_cast<float>(pView->drawableSize().height);
-    _lastResolution = { width, height };
 
     auto now = std::chrono::steady_clock::now();
     float elapsed = std::chrono::duration<float>(now - _startTime).count();
 
-    Uniforms* pU = reinterpret_cast<Uniforms*>(pUniformBuffer->contents());
-    pU->resolution = _lastResolution;
-    pU->time       = elapsed;
-    pU->zoom       = _zoom;
-    pU->pan        = _pan;
-    pU->_pad       = { 0.0f, 0.0f };
-    pUniformBuffer->didModifyRange(NS::Range::Make(0, sizeof(Uniforms)));
+    encodeFrame(pCmd, pView->currentRenderPassDescriptor(), width, height, elapsed);
 
-    MTL::RenderPassDescriptor* pRpd = pView->currentRenderPassDescriptor();
-    MTL::RenderCommandEncoder* pEnc = pCmd->renderCommandEncoder(pRpd);
-
-    pEnc->setRenderPipelineState(_pPSO);
-    pEnc->setFragmentBuffer(pUniformBuffer, 0, 0);
-    pEnc->drawPrimitives(MTL::PrimitiveType::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
-
-    pEnc->endEncoding();
     pCmd->presentDrawable(pView->currentDrawable());
     pCmd->commit();
 
     pPool->release();
+}
+
+bool Renderer::renderFrameToPixels(float width,
+                                   float height,
+                                   float time,
+                                   std::vector<uint8_t>* pPixels)
+{
+    NS::AutoreleasePool* pPool = NS::AutoreleasePool::alloc()->init();
+
+    const NS::UInteger pixelWidth = static_cast<NS::UInteger>(width);
+    const NS::UInteger pixelHeight = static_cast<NS::UInteger>(height);
+    const NS::UInteger bytesPerPixel = 4;
+    const NS::UInteger bytesPerRow = pixelWidth * bytesPerPixel;
+
+    pPixels->resize(bytesPerRow * pixelHeight);
+
+    MTL::TextureDescriptor* pTextureDesc = MTL::TextureDescriptor::texture2DDescriptor(
+        MTL::PixelFormat::PixelFormatBGRA8Unorm_sRGB,
+        pixelWidth,
+        pixelHeight,
+        false);
+    pTextureDesc->setStorageMode(MTL::StorageModeShared);
+    pTextureDesc->setUsage(MTL::TextureUsageRenderTarget);
+
+    MTL::Texture* pTexture = _pDevice->newTexture(pTextureDesc);
+    if (!pTexture)
+    {
+        pPool->release();
+        return false;
+    }
+
+    MTL::RenderPassDescriptor* pRpd = MTL::RenderPassDescriptor::renderPassDescriptor();
+    MTL::RenderPassColorAttachmentDescriptor* pColor = pRpd->colorAttachments()->object(0);
+    pColor->setTexture(pTexture);
+    pColor->setLoadAction(MTL::LoadActionClear);
+    pColor->setStoreAction(MTL::StoreActionStore);
+    pColor->setClearColor(MTL::ClearColor::Make(0.0, 0.0, 0.0, 1.0));
+
+    MTL::CommandBuffer* pCmd = _pCommandQueue->commandBuffer();
+    encodeFrame(pCmd, pRpd, width, height, time);
+    pCmd->commit();
+    pCmd->waitUntilCompleted();
+
+    MTL::Region region = MTL::Region::Make2D(0, 0, pixelWidth, pixelHeight);
+    pTexture->getBytes(pPixels->data(), bytesPerRow, region, 0);
+
+    pTexture->release();
+    pPool->release();
+
+    return true;
+}
+
+static int writeVideo(const Options& options)
+{
+    std::string error;
+    std::filesystem::path moviePath;
+    std::filesystem::path visualizationFolder = createVisualizationFolder(options, &moviePath, &error);
+    if (visualizationFolder.empty())
+    {
+        std::fprintf(stderr, "Failed to create visualization folder: %s\n", error.c_str());
+        return 1;
+    }
+
+    MTL::Device* pDevice = MTL::CreateSystemDefaultDevice();
+    if (!pDevice)
+    {
+        std::fprintf(stderr, "Metal device unavailable\n");
+        return 1;
+    }
+
+    Renderer renderer(pDevice);
+    pDevice->release();
+
+    VideoWriter writer(moviePath.string(), options.width, options.height, options.fps, &error);
+    if (!writer.isOpen())
+    {
+        std::fprintf(stderr, "Failed to create video writer: %s\n", error.c_str());
+        return 1;
+    }
+
+    const int totalFrames = std::max(1, static_cast<int>(options.duration * static_cast<float>(options.fps) + 0.5f));
+    const size_t bytesPerRow = static_cast<size_t>(options.width) * 4;
+    std::vector<uint8_t> pixels;
+
+    for (int frame = 0; frame < totalFrames; ++frame)
+    {
+        float time = static_cast<float>(frame) / static_cast<float>(options.fps);
+        if (!renderer.renderFrameToPixels(static_cast<float>(options.width),
+                                          static_cast<float>(options.height),
+                                          time,
+                                          &pixels))
+        {
+            std::fprintf(stderr, "Failed to render frame %d\n", frame);
+            return 1;
+        }
+
+        if (!writer.appendFrame(pixels.data(), bytesPerRow, frame, &error))
+        {
+            std::fprintf(stderr, "Failed to append frame %d: %s\n", frame, error.c_str());
+            return 1;
+        }
+
+        if ((frame + 1) % options.fps == 0 || frame + 1 == totalFrames)
+        {
+            std::fprintf(stderr,
+                         "\rRendered %d/%d frames",
+                         frame + 1,
+                         totalFrames);
+            std::fflush(stderr);
+        }
+    }
+
+    if (!writer.finish(&error))
+    {
+        std::fprintf(stderr, "\nFailed to finish video: %s\n", error.c_str());
+        return 1;
+    }
+
+    std::filesystem::path infoPath = visualizationFolder / "shader-info.txt";
+    if (!writeShaderInfo(infoPath, moviePath, options, totalFrames, &error))
+    {
+        std::fprintf(stderr, "\nFailed to write shader info: %s\n", error.c_str());
+        return 1;
+    }
+
+    std::fprintf(stderr, "\nWrote %s\n", moviePath.string().c_str());
+    std::fprintf(stderr, "Wrote %s\n", infoPath.string().c_str());
+    return 0;
 }

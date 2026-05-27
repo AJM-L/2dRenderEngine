@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-APP_RENDER_PIPELINE_OBJECTS=src/render-pipeline/render-pipeline.o
+APP_RENDER_PIPELINE_OBJECTS=src/render-pipeline/render-pipeline.o \
+	src/render-pipeline/video-writer.o
 
 ifdef DEBUG
 DBG_OPT_FLAGS=-g
@@ -27,12 +28,15 @@ ASAN_FLAGS=
 endif
 
 CC=clang++
-CFLAGS=-Wall -std=c++17 -I./metal-cpp -I./metal-cpp-extensions -fno-objc-arc $(DBG_OPT_FLAGS) $(ASAN_FLAGS)
-LDFLAGS=-framework Metal -framework Foundation -framework Cocoa -framework CoreGraphics -framework MetalKit 
+CFLAGS=-Wall -std=c++17 -I. -I./metal-cpp -I./metal-cpp-extensions -fno-objc-arc $(DBG_OPT_FLAGS) $(ASAN_FLAGS)
+LDFLAGS=-framework Metal -framework Foundation -framework Cocoa -framework CoreGraphics -framework MetalKit -framework AVFoundation -framework CoreVideo -framework CoreMedia
 
 VPATH=./metal-cpp
 
 %.o: %.cpp
+	$(CC) -c $(CFLAGS) $< -o $@
+
+%.o: %.mm
 	$(CC) -c $(CFLAGS) $< -o $@
 
 
